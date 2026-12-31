@@ -473,6 +473,12 @@ button.nav-button:focus-visible {
 .qp-banner .qp-msg .qp-x:hover { color: var(--qp-fg); }
 
 .qp-panel { display: flex; flex-direction: column; gap: 1.4em; }
+/* A section header with a control in it (the Potential panel's Reduce
+   button): the title on the left, the button on the right. */
+.qp-section h4.qp-h4-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.qp-section h4 .nav-button { text-transform: none; letter-spacing: 0; }
 .qp-section h4 {
     margin: 0 0 0.5em 0;
     font-size: 0.9em;

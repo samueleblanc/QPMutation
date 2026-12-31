@@ -700,6 +700,171 @@ function QPEngine() {
   // a caller running this off the main thread (see the worker in PART 6)
   // can say what it is doing during a mutation that takes minutes; when it
   // is absent this function behaves exactly as before.
+  // ---------- DWZ reduction (the Splitting Theorem), on its own ----------
+  // Everything from the change of basis to the pair-splitting loop, lifted
+  // out of mutateQP so that it can also be run on a potential the user
+  // wrote by hand. mutateQP calls it on the PREMUTATED potential; reduceQP
+  // below calls it on whatever it is given. The two are the same operation:
+  // nothing in here knows or cares where a degree-2 term came from.
+  //
+  // Mutates `arrows` (deletes each gamma/delta pair, and diagonalization
+  // may add arrows via idBox) and appends to `warnings`. Returns the
+  // reduced potential.
+  function reduceInto(arrows, potential, maxLen, idBox, truncated, warnings, report) {
+    report('Diagonalizing the quadratic part');
+    let current = diagonalizeQuadraticPart(arrows, potential, maxLen, idBox, truncated);
+
+    const removedIds = new Set();
+    const twoCycles = [...current.values()].filter(t => t.word.length === 2);
+    if (twoCycles.length > 0) {
+      const use = new Map();
+      for (const t of twoCycles) for (const id of t.word) use.set(id, (use.get(id) || 0) + 1);
+      const conflict = [...use.values()].some(c => c > 1);
+      if (conflict) {
+        // Shouldn't happen after diagonalizeQuadraticPart — kept as a guard.
+        warnings.push('Internal: the quadratic part still has overlapping 2-cycles after diagonalization; stopping early as a precaution.');
+      } else {
+        // Splitting Theorem (DWZ Lemmas 4.7-4.8): current =
+        // Sum_k(gamma_k delta_k) + R, a clean sum of 2-cycles each with
+        // coefficient exactly 1 (diagonalizeQuadraticPart already put it
+        // in this "reduced" form). Split R into gamma_k*u_k + v_k*delta_k
+        // + S' for EVERY pair k at once via splitByPriority (a genuine
+        // partition of R's terms, so no double counting even for a term
+        // touching more than one pair). If every u_k, v_k is empty,
+        // current is already an honest direct sum and every pair can be
+        // dropped. Otherwise apply the SINGLE unitriangular automorphism
+        // phi(gamma_k) = gamma_k - v_k, phi(delta_k) = delta_k - u_k for
+        // every k simultaneously (fixing every other arrow) to the whole
+        // potential — this is DWZ's Lemma 4.8 exactly, not a
+        // pair-by-pair composition. Expanding
+        // (gamma_k-v_k)(delta_k-u_k) = gamma_k delta_k - gamma_k u_k -
+        // v_k delta_k + v_k u_k shows this cancels every pair's linear
+        // coupling in one round and leaves a new error v_k*u_k of
+        // strictly higher length (u_k, v_k both have length >= 2, since R
+        // starts at length 3), so iterating drives every u_k, v_k to
+        // exactly 0 -- Lemma 4.7's limiting process. Since this engine
+        // truncates at maxLen anyway, "the limit" here just means
+        // iterating until convergence or until a round no longer changes
+        // anything visible at length <= maxLen; the round cap below is a
+        // generous bound in case neither trips first.
+        const pairs = twoCycles.map(t => ({ gamma: t.word[0], delta: t.word[1] }));
+        for (const t of twoCycles) {
+          if (!feq(t.coeff, fone)) warnings.push('Internal: a 2-cycle coefficient was not normalized to 1 before splitting.');
+        }
+        const priorityOf = new Map(), roleOf = new Map();
+        pairs.forEach((p, idx) => {
+          priorityOf.set(p.gamma, 2 * idx); roleOf.set(p.gamma, { kind: 'gamma', idx });
+          priorityOf.set(p.delta, 2 * idx + 1); roleOf.set(p.delta, { kind: 'delta', idx });
+        });
+        const MAX_SPLIT_ROUNDS = maxLen + 6;
+        let round = 0;
+        for (;;) {
+          report('Splitting ' + pairs.length + ' two-cycle pair' + (pairs.length != 1 ? 's' : '') + ', round ' + (round + 1));
+          const { u, v } = splitByPriority(current, pairs, priorityOf, roleOf);
+          const converged = pairs.every((_, idx) => u[idx].size === 0 && v[idx].size === 0);
+          if (converged) break;
+          if (round >= MAX_SPLIT_ROUNDS) { truncated.value = true; break; }
+          const substitutions = new Map();
+          pairs.forEach((p, idx) => {
+            substitutions.set(p.gamma, [{ path: [p.gamma], coeff: fone }, ...[...v[idx].values()].map(({ path, coeff }) => ({ path, coeff: fneg(coeff) }))]);
+            substitutions.set(p.delta, [{ path: [p.delta], coeff: fone }, ...[...u[idx].values()].map(({ path, coeff }) => ({ path, coeff: fneg(coeff) }))]);
+          });
+          const next = potTruncate(applySubstitution(current, substitutions, maxLen, truncated), maxLen, truncated);
+          if (potEqual(next, current)) { current = next; break; } // no further change visible at this length cap
+          current = next;
+          round++;
+        }
+        for (const { gamma, delta } of pairs) {
+          current.delete(keyOf(canonicalWord([gamma, delta])));
+          arrows.delete(gamma); arrows.delete(delta);
+          removedIds.add(gamma); removedIds.add(delta);
+        }
+      }
+    }
+    report('Finishing up');
+    current = potTruncate(current, maxLen, truncated);
+
+    let strayFound = false;
+    for (const [key, t] of [...current]) { if (t.word.some(id => removedIds.has(id))) { current.delete(key); strayFound = true; } }
+    // One check covers every length-cap drop in this function: potTruncate
+    // (tildeW's own cap and the final one above), diagonalizeQuadraticPart's
+    // substitution, and each round of the pair-splitting loop's own
+    // substitution — none of those leave a literal gamma/delta id behind
+    // for `strayFound` to catch on its own (the arrow is fully replaced by
+    // unrelated ids, or the drop happens before any arrow is even deleted),
+    // so `truncated` is the only reliable signal for most of them. It's
+    // also set directly if the splitting loop hits its round cap without
+    // converging.
+    if (truncated.value || strayFound) warnings.push(`At least one cycle of length > ${maxLen} (= max cycle length in the settings)  in the potential was deleted.`);
+
+    // Check the QUIVER's actual arrow structure, not just the potential:
+    // diagonalizeQuadraticPart can leave a rank-deficient block with an
+    // arrow i->j and an arrow j->i both surviving, pairing coefficient
+    // forced to exactly zero — a real 2-cycle even though no length-2
+    // potential term names it. That's the genuine degeneracy witness;
+    // scanning `current` for length-2 terms alone would miss it.
+    // Counted from the multiplicities of each directed vertex pair — the
+    // number of 2-cycles between i and j is min(arrows i->j, arrows j->i),
+    // summed over unordered pairs: that is how many arrows one way can be
+    // paired off against an arrow the other way, which is what the
+    // splitting step cancels. (Not the product, which counts 2-cycles as
+    // distinct closed paths and so reports 2 for the quiver with two arrows
+    // i->j and one j->i, where only one pair can ever cancel.) Done from
+    // the multiplicities rather than by comparing every pair of arrows,
+    // which on a quiver that has just grown to tens of thousands of arrows
+    // dominated the whole mutation.
+    const dirCount = new Map();
+    for (const a of arrows.values()) {
+      if (a.source === a.target) continue;
+      const key = a.source + ',' + a.target;
+      dirCount.set(key, (dirCount.get(key) || 0) + 1);
+    }
+    let residual2Cycles = 0;
+    for (const [key, n] of dirCount) {
+      const comma = key.indexOf(',');
+      const src = +key.slice(0, comma), tgt = +key.slice(comma + 1);
+      if (src >= tgt) continue; // count each unordered pair once
+      const back = dirCount.get(tgt + ',' + src);
+      if (back) residual2Cycles += Math.min(n, back);
+    }
+    if (residual2Cycles > 0) warnings.push(`Resulting quiver still has ${residual2Cycles} two-cycle` + (residual2Cycles != 1 ? 's' : '') + ' (a pair of arrows i↔j survives with no way to cancel it) — the potential is degenerate.');
+
+    return current;
+  }
+
+  // Public entry point: reduce a quiver with potential in place of mutating
+  // it. (Q, W) is reduced when W has no degree-2 part at all — see
+  // isReducedPotential — and the Splitting Theorem says every (Q, W) is
+  // right-equivalent to the direct sum of a reduced and a trivial QP. This
+  // returns the reduced summand.
+  function reduceQP(quiver, potential, maxLen = 8, onProgress) {
+    const report = onProgress || (() => {});
+    const warnings = [];
+    const truncated = { value: false };
+    // Same reason mutateQP rejects loops: a term using a loop twice looks
+    // like a 2-cycle to the change of basis, which cannot move it.
+    for (const a of quiver.arrows.values()) {
+      if (a.source === a.target) {
+        const lv = quiver.vertices.get(a.source);
+        throw new Error(`Cannot reduce: the quiver has a loop at vertex ${lv ? lv.label : a.source}. The reduction needs a loop-free quiver.`);
+      }
+    }
+    // Copied, so a failure part-way through cannot leave the caller's own
+    // quiver half-reduced.
+    const arrows = new Map();
+    for (const [id, a] of quiver.arrows) arrows.set(id, { ...a });
+    const idBox = { value: quiver.nextArrowId };
+    const current = reduceInto(arrows, potential, maxLen, idBox, truncated, warnings, report);
+    const newQuiver = { vertices: quiver.vertices, arrows, nextVertexId: quiver.nextVertexId, nextArrowId: idBox.value };
+    return { quiver: newQuiver, potential: current, warnings: [...new Set(warnings)] };
+  }
+
+  // A QP is reduced exactly when W has no degree-2 part (DWZ: W \u2229 kQ_2 = 0).
+  function isReducedPotential(potential) {
+    for (const t of potential.values()) if (t.word.length === 2) return false;
+    return true;
+  }
+
   function mutateQP(quiver, potential, k, maxLen = 8, onProgress) {
     const report = onProgress || (() => {});
     const warnings = [];
@@ -812,127 +977,8 @@ function QPEngine() {
 
     let arrows = newArrows;
     const idBox = { value: nextId };
-    report('Diagonalizing the quadratic part');
-    let current = diagonalizeQuadraticPart(arrows, tildeW, maxLen, idBox, truncated);
+    let current = reduceInto(arrows, tildeW, maxLen, idBox, truncated, warnings, report);
     nextId = idBox.value;
-
-    const removedIds = new Set();
-    let stoppedOnConflict = false;
-    const twoCycles = [...current.values()].filter(t => t.word.length === 2);
-    if (twoCycles.length > 0) {
-      const use = new Map();
-      for (const t of twoCycles) for (const id of t.word) use.set(id, (use.get(id) || 0) + 1);
-      const conflict = [...use.values()].some(c => c > 1);
-      if (conflict) {
-        // Shouldn't happen after diagonalizeQuadraticPart — kept as a guard.
-        warnings.push('Internal: the quadratic part still has overlapping 2-cycles after diagonalization; stopping early as a precaution.');
-        stoppedOnConflict = true;
-      } else {
-        // Splitting Theorem (DWZ Lemmas 4.7-4.8): current =
-        // Sum_k(gamma_k delta_k) + R, a clean sum of 2-cycles each with
-        // coefficient exactly 1 (diagonalizeQuadraticPart already put it
-        // in this "reduced" form). Split R into gamma_k*u_k + v_k*delta_k
-        // + S' for EVERY pair k at once via splitByPriority (a genuine
-        // partition of R's terms, so no double counting even for a term
-        // touching more than one pair). If every u_k, v_k is empty,
-        // current is already an honest direct sum and every pair can be
-        // dropped. Otherwise apply the SINGLE unitriangular automorphism
-        // phi(gamma_k) = gamma_k - v_k, phi(delta_k) = delta_k - u_k for
-        // every k simultaneously (fixing every other arrow) to the whole
-        // potential — this is DWZ's Lemma 4.8 exactly, not a
-        // pair-by-pair composition. Expanding
-        // (gamma_k-v_k)(delta_k-u_k) = gamma_k delta_k - gamma_k u_k -
-        // v_k delta_k + v_k u_k shows this cancels every pair's linear
-        // coupling in one round and leaves a new error v_k*u_k of
-        // strictly higher length (u_k, v_k both have length >= 2, since R
-        // starts at length 3), so iterating drives every u_k, v_k to
-        // exactly 0 -- Lemma 4.7's limiting process. Since this engine
-        // truncates at maxLen anyway, "the limit" here just means
-        // iterating until convergence or until a round no longer changes
-        // anything visible at length <= maxLen; the round cap below is a
-        // generous bound in case neither trips first.
-        const pairs = twoCycles.map(t => ({ gamma: t.word[0], delta: t.word[1] }));
-        for (const t of twoCycles) {
-          if (!feq(t.coeff, fone)) warnings.push('Internal: a 2-cycle coefficient was not normalized to 1 before splitting.');
-        }
-        const priorityOf = new Map(), roleOf = new Map();
-        pairs.forEach((p, idx) => {
-          priorityOf.set(p.gamma, 2 * idx); roleOf.set(p.gamma, { kind: 'gamma', idx });
-          priorityOf.set(p.delta, 2 * idx + 1); roleOf.set(p.delta, { kind: 'delta', idx });
-        });
-        const MAX_SPLIT_ROUNDS = maxLen + 6;
-        let round = 0;
-        for (;;) {
-          report('Splitting ' + pairs.length + ' two-cycle pair' + (pairs.length != 1 ? 's' : '') + ', round ' + (round + 1));
-          const { u, v } = splitByPriority(current, pairs, priorityOf, roleOf);
-          const converged = pairs.every((_, idx) => u[idx].size === 0 && v[idx].size === 0);
-          if (converged) break;
-          if (round >= MAX_SPLIT_ROUNDS) { truncated.value = true; break; }
-          const substitutions = new Map();
-          pairs.forEach((p, idx) => {
-            substitutions.set(p.gamma, [{ path: [p.gamma], coeff: fone }, ...[...v[idx].values()].map(({ path, coeff }) => ({ path, coeff: fneg(coeff) }))]);
-            substitutions.set(p.delta, [{ path: [p.delta], coeff: fone }, ...[...u[idx].values()].map(({ path, coeff }) => ({ path, coeff: fneg(coeff) }))]);
-          });
-          const next = potTruncate(applySubstitution(current, substitutions, maxLen, truncated), maxLen, truncated);
-          if (potEqual(next, current)) { current = next; break; } // no further change visible at this length cap
-          current = next;
-          round++;
-        }
-        for (const { gamma, delta } of pairs) {
-          current.delete(keyOf(canonicalWord([gamma, delta])));
-          arrows.delete(gamma); arrows.delete(delta);
-          removedIds.add(gamma); removedIds.add(delta);
-        }
-      }
-    }
-    report('Finishing up');
-    current = potTruncate(current, maxLen, truncated);
-
-    let strayFound = false;
-    for (const [key, t] of [...current]) { if (t.word.some(id => removedIds.has(id))) { current.delete(key); strayFound = true; } }
-    // One check covers every length-cap drop in this function: potTruncate
-    // (tildeW's own cap and the final one above), diagonalizeQuadraticPart's
-    // substitution, and each round of the pair-splitting loop's own
-    // substitution — none of those leave a literal gamma/delta id behind
-    // for `strayFound` to catch on its own (the arrow is fully replaced by
-    // unrelated ids, or the drop happens before any arrow is even deleted),
-    // so `truncated` is the only reliable signal for most of them. It's
-    // also set directly if the splitting loop hits its round cap without
-    // converging.
-    if (truncated.value || strayFound) warnings.push(`At least one cycle of length > ${maxLen} (= max cycle length in the settings)  in the potential was deleted.`);
-
-    // Check the QUIVER's actual arrow structure, not just the potential:
-    // diagonalizeQuadraticPart can leave a rank-deficient block with an
-    // arrow i->j and an arrow j->i both surviving, pairing coefficient
-    // forced to exactly zero — a real 2-cycle even though no length-2
-    // potential term names it. That's the genuine degeneracy witness;
-    // scanning `current` for length-2 terms alone would miss it.
-    // Counted from the multiplicities of each directed vertex pair — the
-    // number of 2-cycles between i and j is min(arrows i->j, arrows j->i),
-    // summed over unordered pairs: that is how many arrows one way can be
-    // paired off against an arrow the other way, which is what the
-    // splitting step cancels. (Not the product, which counts 2-cycles as
-    // distinct closed paths and so reports 2 for the quiver with two arrows
-    // i->j and one j->i, where only one pair can ever cancel.) Done from
-    // the multiplicities rather than by comparing every pair of arrows,
-    // which on a quiver that has just grown to tens of thousands of arrows
-    // dominated the whole mutation.
-    const dirCount = new Map();
-    for (const a of arrows.values()) {
-      if (a.source === a.target) continue;
-      const key = a.source + ',' + a.target;
-      dirCount.set(key, (dirCount.get(key) || 0) + 1);
-    }
-    let residual2Cycles = 0;
-    for (const [key, n] of dirCount) {
-      const comma = key.indexOf(',');
-      const src = +key.slice(0, comma), tgt = +key.slice(comma + 1);
-      if (src >= tgt) continue; // count each unordered pair once
-      const back = dirCount.get(tgt + ',' + src);
-      if (back) residual2Cycles += Math.min(n, back);
-    }
-    if (residual2Cycles > 0) warnings.push(`Resulting quiver still has ${residual2Cycles} two-cycle` + (residual2Cycles != 1 ? 's' : '') + ' (a pair of arrows i↔j survives with no way to cancel it) — the potential is degenerate.');
-
     const newQuiver = { vertices: quiver.vertices, arrows, nextVertexId: quiver.nextVertexId, nextArrowId: nextId };
     // Dedupe as a safety net — every message above is pushed from exactly
     // one place, but keeping this cheap dedupe means a future added warning
@@ -944,7 +990,8 @@ function QPEngine() {
     F, fadd, fsub, fmul, fdiv, fneg, finv, fisZero, feq, fone, fzero, fToString, fParse,
     RationalField, makePrimeField, getField, setField, isPrime,
     makeQuiver, addVertex, addArrow, defaultArrowLabel,
-    canonicalWord, potAdd, potTruncate, potEqual, splitByPriority, applySubstitution, mutateQP,
+    canonicalWord, potAdd, potTruncate, potEqual, splitByPriority, applySubstitution,
+    mutateQP, reduceQP, isReducedPotential,
     labelOf,
   };
 }
@@ -2577,11 +2624,29 @@ function onTermListScroll() {
     if (termVirtual) renderTermWindow(document.getElementById('termList'));
   });
 }
+// "Reduce" when W still has a degree-2 part, "Reduced" (and dead) when it
+// does not. The second is the usual state: every mutation ends by reducing,
+// so the button only comes alive for a potential written or imported by
+// hand. Note this is a statement about W, not about the quiver — a
+// degenerate QP can keep a 2-cycle in the quiver with no length-2 term
+// naming it, and that one is reported by the structural banner instead.
+function syncReduceButton() {
+  const btn = document.getElementById('reduceBtn');
+  if (!btn) return;
+  const reduced = QP.isReducedPotential(state.potential);
+  btn.textContent = reduced ? 'Reduced' : 'Reduce';
+  btn.disabled = reduced;
+  btn.title = reduced
+    ? 'The potential has no degree-2 part, so (Q, W) is already reduced. Mutation reduces as its last step, so this is the normal state.'
+    : 'Split off the trivial summand (DWZ Splitting Theorem): cancel the degree-2 part of W and delete the pairs of arrows it uses.';
+}
+
 function renderTerms() {
   const list = document.getElementById('termList');
   const empty = document.getElementById('termEmpty');
   termArray = [...state.potential.values()];
   document.getElementById('termCount').textContent = termArray.length;
+  syncReduceButton();
   empty.style.display = termArray.length ? 'none' : '';
   const wantVirtual = termArray.length > VIRTUAL_TERM_ROWS;
   // A different potential (a mutation, an undo, an import) starts the list
@@ -2829,6 +2894,26 @@ document.getElementById('clearBtn').addEventListener('click', () => {
   });
 });
 document.getElementById('relabelBtn').addEventListener('click', relabelAll);
+document.getElementById('reduceBtn').addEventListener('click', () => {
+  if (qpPending) return;                                   // one heavy job at a time
+  if (QP.isReducedPotential(state.potential)) return;      // the button is disabled, but don't rely on that alone
+  let res;
+  try {
+    res = QP.reduceQP(state.quiver, state.potential, state.maxLen);
+  } catch (err) {
+    addMessage('Could not reduce: ' + err.message, 'warn');
+    return;
+  }
+  const removed = state.quiver.arrows.size - res.quiver.arrows.size;
+  state.quiver = res.quiver; state.potential = res.potential;
+  state.selection = null; state.termDraft = []; state.arrowDraftSource = null; state.highlightedTermKey = null;
+  snapshot('Reduce potential');
+  for (const w of res.warnings) addMessage(w, 'warn');
+  renderAll();
+  addMessage(removed > 0
+    ? `Reduced: split off the trivial summand, removing ${removed} arrow` + (removed != 1 ? 's' : '') + '.'
+    : 'Reduced: the degree-2 part of the potential is gone.', 'ok');
+});
 document.getElementById('presetSel').addEventListener('change', (e) => { if (e.target.value) { loadPreset(e.target.value); e.target.value = ''; } });
 document.getElementById('maxLenRange').addEventListener('input', (e) => { state.maxLen = parseInt(e.target.value, 10); document.getElementById('maxLenVal').textContent = state.maxLen;
 document.getElementById('maxLenVal1').textContent = state.maxLen;});
